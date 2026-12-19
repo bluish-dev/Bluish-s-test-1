@@ -65221,9 +65221,9 @@ factories["main/reanimation/awes_original_ragdoll"] = function(...)
 end
 
 -- Death Reanimation (truly_prankster)
--- Built-in method factory for Uhhhhhh Reanimated Modded.
--- Reuses the existing Awes R6 follower for limb pose/physics, while this
--- wrapper handles the remote staging position and death/respawn cycle.
+-- Version 3: configurable staging, bounded retries, event-driven respawns,
+-- cached R6 references, and low-overhead readiness waits.
+-- The existing Awes R6 follower remains the only limb-animation driver.
 
 factories["main/reanimation/death_reanimation"] = function(...)
 	return function(ctx)
@@ -65235,32 +65235,46 @@ factories["main/reanimation/death_reanimation"] = function(...)
 		reanimatorSettings.DeathReanimation = type(reanimatorSettings.DeathReanimation) == "table"
 			and reanimatorSettings.DeathReanimation or {}
 		local settings = reanimatorSettings.DeathReanimation
+		local physicalPlayer = ctx.PhysicalPlayer or ctx.Player
 
-		local function finite(value, fallback)
+		local function finite(value, fallback, minimum, maximum)
 			value = tonumber(value)
 			if type(value) ~= "number" or value ~= value or math.abs(value) == math.huge then
-				return fallback
+				value = fallback
 			end
-			return math.clamp(value, -100000, 100000)
+			return math.clamp(value, minimum, maximum)
 		end
 
-		settings.X = finite(settings.X, 0)
-		settings.Y = finite(settings.Y, 10000)
-		settings.Z = finite(settings.Z, 0)
+		settings.X = finite(settings.X, 0, -100000, 100000)
+		settings.Y = finite(settings.Y, 10000, -100000, 100000)
+		settings.Z = finite(settings.Z, 0, -100000, 100000)
+		settings.Pitch = finite(settings.Pitch, 0, -180, 180)
+		settings.Yaw = finite(settings.Yaw, 0, -180, 180)
+		settings.Roll = finite(settings.Roll, 0, -180, 180)
+		settings.LoadTimeout = finite(settings.LoadTimeout, 12, 3, 30)
+		settings.ControllerTimeout = finite(settings.ControllerTimeout, 5, 1, 15)
+		settings.PollInterval = finite(settings.PollInterval, 0.05, 0.02, 0.25)
+		settings.SettleFrames = math.floor(finite(settings.SettleFrames, 1, 0, 3) + 0.5)
+		settings.RetryCount = math.floor(finite(settings.RetryCount, 2, 0, 5) + 0.5)
 		settings.RepeatOnRespawn = settings.RepeatOnRespawn ~= false
+		settings.PreserveRotation = settings.PreserveRotation ~= false
+		settings.ZeroVelocity = settings.ZeroVelocity ~= false
+		settings.RetryFailedSetup = settings.RetryFailedSetup ~= false
+		settings.NotifyOnRespawn = settings.NotifyOnRespawn == true
+		settings.NotifyOnFailure = settings.NotifyOnFailure ~= false
 
-		local function formatPosition()
-			return string.format("%.2f, %.2f, %.2f", settings.X, settings.Y, settings.Z)
+		local function formatTriple(a, b, c)
+			return string.format("%.2f, %.2f, %.2f", a, b, c)
 		end
 
-		local function parsePosition(text)
+		local function parseTriple(value, minimum, maximum)
 			local values = {}
-			for token in string.gmatch(tostring(text) .. ",", "(.-),") do
-				local value = finite(token, nil)
-				if value == nil then
+			for token in string.gmatch(tostring(value) .. ",", "(.-),") do
+				local number = tonumber(token)
+				if not number or number ~= number or math.abs(number) == math.huge then
 					return nil
 				end
-				table.insert(values, value)
+				table.insert(values, math.clamp(number, minimum, maximum))
 			end
 			if #values ~= 3 then
 				return nil
@@ -65271,7 +65285,7 @@ factories["main/reanimation/death_reanimation"] = function(...)
 		local originalConfig = baseOptions and baseOptions.Config
 		baseOptions = table.clone(baseOptions or {})
 		baseOptions.ExposeController = false
-		baseOptions.StartTimeout = 30
+		baseOptions.StartTimeout = math.max(30, settings.LoadTimeout + settings.ControllerTimeout + 5)
 		baseOptions.Config = function(parent)
 			if type(originalConfig) == "function" then
 				originalConfig(parent)
@@ -65281,26 +65295,70 @@ factories["main/reanimation/death_reanimation"] = function(...)
 			ui.CreateSeparator(parent)
 			ui.CreateText(parent, "Death Reanimation (truly_prankster)", 13, Enum.TextXAlignment.Left)
 			ui.CreateText(parent,
-				"The physical R6 body is staged at this position, then the existing Awes follower brings its limbs back to the animated controller.",
+				"Configure staging, respawn behavior, startup reliability, and body stabilization. The Awes follower remains the animation driver.",
 				11, Enum.TextXAlignment.Left)
 
-			local positionBox = ui.CreateTextbox(parent, formatPosition(), "X, Y, Z (studs)", 20)
+			local positionBox = ui.CreateTextbox(parent,
+				formatTriple(settings.X, settings.Y, settings.Z), "Staging position: X, Y, Z", 20)
 			positionBox.FocusLost:Connect(function()
-				local x, y, z = parsePosition(positionBox.Text)
+				local x, y, z = parseTriple(positionBox.Text, -100000, 100000)
 				if x == nil then
-					positionBox.Text = formatPosition()
+					positionBox.Text = formatTriple(settings.X, settings.Y, settings.Z)
 					ctx.Notify("Enter three valid coordinates separated by commas.")
 					return
 				end
 				settings.X, settings.Y, settings.Z = x, y, z
-				positionBox.Text = formatPosition()
+				positionBox.Text = formatTriple(x, y, z)
 			end)
 
-			local repeatSwitch = ui.CreateSwitch(parent,
-				"Repeat the death setup after every respawn", settings.RepeatOnRespawn)
-			repeatSwitch.Changed:Connect(function(value)
-				settings.RepeatOnRespawn = value == true
+			local rotationBox = ui.CreateTextbox(parent,
+				formatTriple(settings.Pitch, settings.Yaw, settings.Roll), "Custom rotation: pitch, yaw, roll", 20)
+			rotationBox.FocusLost:Connect(function()
+				local pitch, yaw, roll = parseTriple(rotationBox.Text, -180, 180)
+				if pitch == nil then
+					rotationBox.Text = formatTriple(settings.Pitch, settings.Yaw, settings.Roll)
+					ctx.Notify("Enter three valid rotation angles separated by commas.")
+					return
+				end
+				settings.Pitch, settings.Yaw, settings.Roll = pitch, yaw, roll
+				rotationBox.Text = formatTriple(pitch, yaw, roll)
 			end)
+
+			local function addSwitch(title, key)
+				local control = ui.CreateSwitch(parent, title, settings[key] == true)
+				control.Changed:Connect(function(value)
+					settings[key] = value == true
+				end)
+				return control
+			end
+
+			local function addSlider(title, key, minimum, maximum, step, integer)
+				local control = ui.CreateSlider(parent, title, settings[key], minimum, maximum, step)
+				control.Changed:Connect(function(value)
+					local normalized = finite(value, settings[key], minimum, maximum)
+					if integer then
+						normalized = math.floor(normalized + 0.5)
+					end
+					settings[key] = normalized
+					control.Value = normalized
+				end)
+				return control
+			end
+
+			addSwitch("Repeat setup after every respawn", "RepeatOnRespawn")
+			addSwitch("Preserve the character's current facing direction", "PreserveRotation")
+			addSwitch("Zero body velocity during staging", "ZeroVelocity")
+			addSwitch("Retry setup when a character is not ready", "RetryFailedSetup")
+			addSwitch("Show a notification after each respawn setup", "NotifyOnRespawn")
+			addSwitch("Notify when setup ultimately fails", "NotifyOnFailure")
+
+			ui.CreateSeparator(parent)
+			ui.CreateText(parent, "Startup and reliability", 12, Enum.TextXAlignment.Left)
+			addSlider("Character load timeout (seconds)", "LoadTimeout", 3, 30, 1, false)
+			addSlider("Controller wait timeout (seconds)", "ControllerTimeout", 1, 15, 0.5, false)
+			addSlider("Readiness polling interval (seconds)", "PollInterval", 0.02, 0.25, 0.01, false)
+			addSlider("Follower settle frames before staging", "SettleFrames", 0, 3, 1, true)
+			addSlider("Additional setup retries", "RetryCount", 0, 5, 1, true)
 		end
 
 		local R6Parts = {
@@ -65308,191 +65366,279 @@ factories["main/reanimation/death_reanimation"] = function(...)
 			"Left Arm", "Right Arm", "Left Leg", "Right Leg",
 		}
 		local R6PartCount = #R6Parts
-		local LOAD_TIMEOUT = 12
+		local ZERO = Vector3.zero
 
-		local function hasR6Body(character)
+		-- Readiness checks are time-based instead of running once per render or
+		-- physics frame. The validated part table is reused by the staging step.
+		local function waitForR6Body(character, timeout)
 			if not character then
-				return false
+				return nil, nil, nil, "character is missing"
 			end
+
+			local deadline = os.clock() + (timeout or settings.LoadTimeout)
+			local parts = {}
+			repeat
+				if ctx.IsStopping() or not character.Parent then
+					return nil, nil, nil, "character was removed"
+				end
+				local currentCharacter = physicalPlayer.Character
+				if currentCharacter and currentCharacter ~= character then
+					return nil, nil, nil, "character was replaced by a newer respawn"
+				end
+
+				local humanoid = character:FindFirstChildOfClass("Humanoid")
+				if humanoid and humanoid.RigType ~= Enum.HumanoidRigType.R6 then
+					return humanoid, nil, nil, "character is not R6"
+				end
+
+				local complete = humanoid ~= nil
+				if complete then
+					for i = 1, R6PartCount do
+						local name = R6Parts[i]
+						local part = character:FindFirstChild(name)
+						if part and part:IsA("BasePart") then
+							parts[name] = part
+					else
+							complete = false
+							parts[name] = nil
+						end
+					end
+				end
+
+				if complete then
+					return humanoid, parts.HumanoidRootPart, parts, nil
+				end
+
+				local remaining = deadline - os.clock()
+				if remaining <= 0 then
+					break
+				end
+				task.wait(math.min(settings.PollInterval, remaining))
+			until false
+
+			return nil, nil, nil, "timed out waiting for the R6 body parts"
+		end
+
+		local function stillValid(character, humanoid)
+			return not ctx.IsStopping()
+				and character ~= nil and character.Parent ~= nil
+				and humanoid ~= nil and humanoid.Parent == character
+				and humanoid.Health > 0
+				and physicalPlayer.Character == character
+		end
+
+		local function partsStillValid(character, parts)
 			for i = 1, R6PartCount do
-				local part = character:FindFirstChild(R6Parts[i])
-				if not part or not part:IsA("BasePart") then
+				local part = parts[R6Parts[i]]
+				if not part or part.Parent ~= character then
 					return false
 				end
 			end
 			return true
 		end
 
-		-- Static helpers so pcall never has to build a closure on the hot path.
-		local ZERO = Vector3.zero
-		local function zeroPart(part)
-			part.AssemblyLinearVelocity = ZERO
-			part.AssemblyAngularVelocity = ZERO
-		end
-
-		-- Zeroing one part zeroes its whole welded assembly, so the top-level
-		-- parts plus accessory/tool handles cover everything GetDescendants did,
-		-- without walking (and allocating for) every instance in the model.
 		local function zeroBody(character)
+			local seenAssemblies = {}
+			local function zeroAssembly(assembly)
+				assembly.AssemblyLinearVelocity = ZERO
+				assembly.AssemblyAngularVelocity = ZERO
+			end
+			local function zeroPart(part)
+				if not part or not part.Parent then
+					return
+				end
+				local assembly = part.AssemblyRootPart or part
+				if seenAssemblies[assembly] then
+					return
+				end
+				seenAssemblies[assembly] = true
+				-- A single non-writable assembly should not abort the entire setup.
+				pcall(zeroAssembly, assembly)
+			end
+
 			for _, child in ipairs(character:GetChildren()) do
 				if child:IsA("BasePart") then
-					pcall(zeroPart, child)
+					zeroPart(child)
 				else
 					local handle = child:FindFirstChild("Handle")
 					if handle and handle:IsA("BasePart") then
-						pcall(zeroPart, handle)
+						zeroPart(handle)
 					end
 				end
 			end
 		end
 
-		local function fireDeathSignal(humanoid)
-			replicatesignal(humanoid.ServerBreakJoints)
-		end
-
-		local function killLocally(humanoid)
-			humanoid.Health = 0
-			humanoid:ChangeState(Enum.HumanoidStateType.Dead)
-		end
-
 		local function Start()
 			local preSimulation = ctx.RunService.PreSimulation
-			local physicalPlayer = ctx.PhysicalPlayer or ctx.Player
-
+			local initialDeadline = os.clock() + settings.LoadTimeout
 			local initialCharacter, initialHumanoid
-			local loadDeadline = os.clock() + LOAD_TIMEOUT
-			repeat
-				initialCharacter, initialHumanoid = ctx.GetCharacter()
-				if initialCharacter and initialHumanoid and hasR6Body(initialCharacter) then
-					break
-				end
-				if ctx.IsStopping() then
-					return
-				end
-				preSimulation:Wait()
-			until os.clock() >= loadDeadline
+			local initialReason
 
-			assert(initialCharacter and initialHumanoid and hasR6Body(initialCharacter),
-				"Death Reanimation timed out waiting for the R6 character")
-			assert(initialHumanoid.RigType == Enum.HumanoidRigType.R6,
-				"Death Reanimation currently supports R6 only")
+			while not ctx.IsStopping() and os.clock() < initialDeadline do
+				local character = ctx.GetCharacter()
+				if character and character.Parent then
+					local humanoid, _, _, reason = waitForR6Body(character,
+						math.max(initialDeadline - os.clock(), 0))
+					if humanoid and humanoid.RigType == Enum.HumanoidRigType.R6 then
+						initialCharacter, initialHumanoid = character, humanoid
+						break
+				end
+					initialReason = reason
+					if reason == "character is not R6" then
+						error("Death Reanimation currently supports R6 only", 0)
+					end
+				end
+				local remaining = initialDeadline - os.clock()
+				if remaining > 0 then
+					task.wait(math.min(settings.PollInterval, remaining))
+				end
+			end
+
+			assert(initialCharacter and initialHumanoid and initialHumanoid.RigType == Enum.HumanoidRigType.R6,
+				"Death Reanimation could not initialize the R6 character: " .. tostring(initialReason or "timeout"))
 
 			local processed = setmetatable({}, { __mode = "k" })
 			local queued = setmetatable({}, { __mode = "k" })
 			local warnedAboutReplication = false
 
-			-- One check instead of the same four-condition block pasted three times.
-			local function stillValid(character, humanoid)
-				return not ctx.IsStopping()
-					and character.Parent ~= nil
-					and humanoid.Health > 0
-					and physicalPlayer.Character == character
-			end
-
 			local function waitForController()
-				local deadline = os.clock() + LOAD_TIMEOUT
-				while not ctx.IsStopping() and os.clock() < deadline do
+				local deadline = os.clock() + settings.ControllerTimeout
+				repeat
+					if ctx.IsStopping() then
+						return nil
+					end
 					local controller = ctx.Reanimate.Character
-					local controllerRoot = controller and controller:FindFirstChild("HumanoidRootPart")
-					if controller and controller.Parent and controllerRoot and controllerRoot:IsA("BasePart") then
+					local root = controller and controller:FindFirstChild("HumanoidRootPart")
+					if controller and controller.Parent and root and root:IsA("BasePart") then
 						return controller
 					end
-					preSimulation:Wait()
-				end
+					local remaining = deadline - os.clock()
+					if remaining <= 0 then
+						break
+					end
+					task.wait(math.min(settings.PollInterval, remaining))
+				until false
 				return nil
 			end
 
 			local function moveBodyRemote(character, root)
 				local rootFrame = root.CFrame
-				local rotation = rootFrame - rootFrame.Position
+				local rotation
+				if settings.PreserveRotation then
+					rotation = rootFrame - rootFrame.Position
+				else
+					rotation = CFrame.Angles(
+						math.rad(settings.Pitch), math.rad(settings.Yaw), math.rad(settings.Roll))
+				end
+
 				local destination = CFrame.new(settings.X, settings.Y, settings.Z) * rotation
 				local pivotOffset = rootFrame:ToObjectSpace(character:GetPivot())
-
-				-- Pivot the whole model in one operation so its joints keep their offsets.
 				character:PivotTo(destination * pivotOffset)
-				zeroBody(character)
+				if settings.ZeroVelocity then
+					zeroBody(character)
+				end
 			end
 
 			local function requestDeath(humanoid)
-				local signalAttempted = false
+				local signalSubmitted = false
 				if type(replicatesignal) == "function" then
-					signalAttempted = pcall(fireDeathSignal, humanoid)
+					signalSubmitted = pcall(function()
+						replicatesignal(humanoid.ServerBreakJoints)
+					end)
 				end
 
-				-- Local fallback only: a server may reject or overwrite these changes.
-				pcall(killLocally, humanoid)
+				-- This local fallback is not proof of server-side acceptance.
+				pcall(function()
+					humanoid.Health = 0
+					humanoid:ChangeState(Enum.HumanoidStateType.Dead)
+				end)
 
-				if not signalAttempted and not warnedAboutReplication then
+				if not signalSubmitted and not warnedAboutReplication then
 					warnedAboutReplication = true
-					ctx.Notify("The death signal could not be submitted by this executor. The server may keep the character alive.")
+					ctx.Notify("The executor could not submit the death signal; the server may keep the character alive.")
 				end
 			end
 
-			local function process(character)
-				local deadline = os.clock() + LOAD_TIMEOUT
-				local humanoid, root
-				repeat
-					if ctx.IsStopping() or not character.Parent then
-						return
-					end
-					humanoid = character:FindFirstChildOfClass("Humanoid")
-					root = character:FindFirstChild("HumanoidRootPart")
-					if humanoid and root and hasR6Body(character) then
-						break
-					end
-					preSimulation:Wait()
-				until os.clock() >= deadline
-
-				if not humanoid or not root or not root:IsA("BasePart") or not hasR6Body(character) then
-					ctx.Notify("Death Reanimation skipped a character that did not finish loading.")
-					return
-				end
-				if humanoid.RigType ~= Enum.HumanoidRigType.R6 then
-					ctx.Notify("Death Reanimation skipped a non-R6 respawn.")
-					return
+			local function processOnce(character)
+				local humanoid, root, parts, reason = waitForR6Body(character, settings.LoadTimeout)
+				if not humanoid or not root or not parts then
+					return false, reason or "R6 body is incomplete"
 				end
 				if not stillValid(character, humanoid) then
-					return
+					return false, "character changed while loading"
 				end
-
 				if not waitForController() or not stillValid(character, humanoid) then
-					return
+					return false, "animation controller was not ready"
 				end
 
-				-- Give the R6 follower one simulation phase to observe this body.
-				preSimulation:Wait()
-				if not stillValid(character, humanoid) then
-					return
+				-- A small configurable settle window lets the follower see the new
+				-- body. Zero frames is the fastest option; one is the safer default.
+				for _ = 1, settings.SettleFrames do
+					preSimulation:Wait()
+					if not stillValid(character, humanoid) then
+						return false, "character changed during staging"
+					end
 				end
 
+				-- Re-check the cached root immediately before using it.
+				if root.Parent ~= character or not partsStillValid(character, parts) then
+					return false, "an R6 body part disappeared during staging"
+				end
 				moveBodyRemote(character, root)
 				processed[character] = true
 				requestDeath(humanoid)
+				return true
 			end
 
-			local function queueCharacter(character)
-				if not character or character == ctx.Reanimate.Character or processed[character] or queued[character] then
+			local function queueCharacter(character, isRespawn)
+				if not character or character == ctx.Reanimate.Character
+					or processed[character] or queued[character] then
 					return
 				end
 				queued[character] = true
 
 				ctx.Spawn(function()
-					local ok, err = pcall(process, character)
-					-- Always released, even if something above errored.
+					local attempts = 1
+					if settings.RetryFailedSetup then
+						attempts += settings.RetryCount
+					end
+					local success, lastReason = false, nil
+					for attempt = 1, attempts do
+						if ctx.IsStopping() or not character.Parent then
+							lastReason = "character was removed"
+							break
+						end
+						local ok, result, reason = pcall(processOnce, character)
+						if ok and result then
+							success = true
+							break
+						end
+						lastReason = ok and reason or result
+						if attempt < attempts then
+							task.wait(math.min(0.1 * attempt, 0.5))
+						end
+					end
+
 					queued[character] = nil
-					if not ok then
-						ctx.Notify("Death Reanimation error: " .. tostring(err))
+					if success then
+						if isRespawn and settings.NotifyOnRespawn then
+							ctx.Notify("Death Reanimation reinitialized after respawn.")
+						end
+					elseif settings.NotifyOnFailure and not ctx.IsStopping() then
+						ctx.Notify("Death Reanimation setup failed: " .. tostring(lastReason or "unknown error"))
 					end
 				end)
 			end
 
+			-- Connect once for this run. The framework tracks and disconnects the
+			-- event connection automatically when this backend stops.
 			ctx.Connect(physicalPlayer.CharacterAdded, function(character)
 				if settings.RepeatOnRespawn then
-					queueCharacter(character)
+					queueCharacter(character, true)
 				end
 			end)
 
-			queueCharacter(initialCharacter)
+			queueCharacter(initialCharacter, false)
 			return baseStart()
 		end
 
