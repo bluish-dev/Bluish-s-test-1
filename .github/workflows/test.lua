@@ -64402,6 +64402,10 @@ factories["main/reanimation/awes_original_ragdoll"] = function(...)
 
 	local DriveNames = {"Torso", "HumanoidRootPart", "Head", "Left Arm", "Right Arm", "Left Leg", "Right Leg"}
 	local LimbNames = {"Head", "Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg"}
+	local LimbSet = {}
+	for _, name in LimbNames do
+		LimbSet[name] = true
+	end
 	local DriveSet = {}
 	for _, name in DriveNames do
 		DriveSet[name] = true
@@ -64596,7 +64600,9 @@ factories["main/reanimation/awes_original_ragdoll"] = function(...)
 					end
 				end
 			end
-			v.LocalTransparencyModifier = lltm
+			if v.LocalTransparencyModifier ~= lltm then
+				v.LocalTransparencyModifier = lltm
+			end
 		end
 		for _, v in body:GetChildren() do
 			if v:IsA("BasePart") then
@@ -64605,12 +64611,13 @@ factories["main/reanimation/awes_original_ragdoll"] = function(...)
 				local h = v:FindFirstChild("Handle")
 				if h and h:IsA("BasePart") then
 					set(h)
-					h.CanCollide = false
+					if h.CanCollide then h.CanCollide = false end
 				end
 			end
 		end
 	end
 
+	local idleT, idleV, netSinV
 	local function DrivePart(part, targetCF, dt, t, visualOnly)
 		if part:IsGrounded() then LastCF[part]=nil physics.Forget(part) return false end
 		local owned = physics.OwnBody and physics.OwnBody(part)
@@ -64624,14 +64631,19 @@ factories["main/reanimation/awes_original_ragdoll"] = function(...)
 			physics.Forget(part)
 			return false
 		end
-		part.CanCollide = false
+		if part.CanCollide then part.CanCollide = false end
 		if visualOnly then
 			part.CFrame = targetCF
 			return true
 		end
 		if physics.AssemblyChanged(part)then LastCF[part]=nil end
 		dt = math.max(dt, 1e-3)
-		local idle = Vector3.new(math.sin(t * 14), math.sin(t * 15 + 1.0472), math.sin(t * 16 + 2.0944)) * 0.001
+		if t ~= idleT then
+			idleT = t
+			idleV = Vector3.new(math.sin(t * 14), math.sin(t * 15 + 1.0472), math.sin(t * 16 + 2.0944)) * 0.001
+			netSinV = (math.sin(t * 0.5) + 1) / 2
+		end
+		local idle = idleV
 		local last = LastCF[part] or targetCF
 		local tvel = (targetCF.Position - last.Position) / dt
 		if tvel.Magnitude > 16384 then
@@ -64640,7 +64652,7 @@ factories["main/reanimation/awes_original_ragdoll"] = function(...)
 		if tvel.Magnitude < 0.12 then
 			targetCF += idle
 		end
-		local netless = Reanimate.NetlessVelocity + (math.sin(t * 0.5) + 1) / 2
+		local netless = Reanimate.NetlessVelocity + netSinV
 		local flat = Vector3.new(tvel.X, 0, tvel.Z)
 		if flat.Magnitude > netless then
 			flat = flat.Unit * netless
@@ -64745,6 +64757,12 @@ factories["main/reanimation/awes_original_ragdoll"] = function(...)
 		end
 	end
 
+	local function lockFallenHeight()
+		local height = workspace.FallenPartsDestroyHeight
+		if height == height then -- already NaN means nothing to write
+			workspace.FallenPartsDestroyHeight = 0/0
+		end
+	end
 	local ResetOriginalBody=function()end
 	local function Start()
 		local InitCFrame = nil
@@ -64770,7 +64788,7 @@ factories["main/reanimation/awes_original_ragdoll"] = function(...)
 		local lastcheck = 0
 		while not ctx.IsStopping() do
 			local dt = RunService.PreSimulation:Wait()
-			pcall(function() workspace.FallenPartsDestroyHeight = 0/0 end)
+			pcall(lockFallenHeight)
 			local t = os.clock()
 			local body = Player.Character
 			local fake = Reanimate.Character
@@ -64791,9 +64809,10 @@ factories["main/reanimation/awes_original_ragdoll"] = function(...)
 					end
 					okay = DriveBody(body, fake, dt, t, false)
 				end
+				local wantTransparency = okay and 1 or Reanimate.PlaceholderTransparency
 				for _, v in fake:GetChildren() do
-					if v:IsA("BasePart") and table.find(LimbNames, v.Name) then
-						v.Transparency = okay and 1 or Reanimate.PlaceholderTransparency
+					if LimbSet[v.Name] and v:IsA("BasePart") and v.Transparency ~= wantTransparency then
+						v.Transparency = wantTransparency
 					end
 				end
 			end
@@ -65288,13 +65307,15 @@ factories["main/reanimation/death_reanimation"] = function(...)
 			"HumanoidRootPart", "Head", "Torso",
 			"Left Arm", "Right Arm", "Left Leg", "Right Leg",
 		}
+		local R6PartCount = #R6Parts
+		local LOAD_TIMEOUT = 12
 
 		local function hasR6Body(character)
 			if not character then
 				return false
 			end
-			for _, name in ipairs(R6Parts) do
-				local part = character:FindFirstChild(name)
+			for i = 1, R6PartCount do
+				local part = character:FindFirstChild(R6Parts[i])
 				if not part or not part:IsA("BasePart") then
 					return false
 				end
@@ -65302,9 +65323,44 @@ factories["main/reanimation/death_reanimation"] = function(...)
 			return true
 		end
 
+		-- Static helpers so pcall never has to build a closure on the hot path.
+		local ZERO = Vector3.zero
+		local function zeroPart(part)
+			part.AssemblyLinearVelocity = ZERO
+			part.AssemblyAngularVelocity = ZERO
+		end
+
+		-- Zeroing one part zeroes its whole welded assembly, so the top-level
+		-- parts plus accessory/tool handles cover everything GetDescendants did,
+		-- without walking (and allocating for) every instance in the model.
+		local function zeroBody(character)
+			for _, child in ipairs(character:GetChildren()) do
+				if child:IsA("BasePart") then
+					pcall(zeroPart, child)
+				else
+					local handle = child:FindFirstChild("Handle")
+					if handle and handle:IsA("BasePart") then
+						pcall(zeroPart, handle)
+					end
+				end
+			end
+		end
+
+		local function fireDeathSignal(humanoid)
+			replicatesignal(humanoid.ServerBreakJoints)
+		end
+
+		local function killLocally(humanoid)
+			humanoid.Health = 0
+			humanoid:ChangeState(Enum.HumanoidStateType.Dead)
+		end
+
 		local function Start()
+			local preSimulation = ctx.RunService.PreSimulation
+			local physicalPlayer = ctx.PhysicalPlayer or ctx.Player
+
 			local initialCharacter, initialHumanoid
-			local loadDeadline = os.clock() + 12
+			local loadDeadline = os.clock() + LOAD_TIMEOUT
 			repeat
 				initialCharacter, initialHumanoid = ctx.GetCharacter()
 				if initialCharacter and initialHumanoid and hasR6Body(initialCharacter) then
@@ -65313,7 +65369,7 @@ factories["main/reanimation/death_reanimation"] = function(...)
 				if ctx.IsStopping() then
 					return
 				end
-				ctx.RunService.PreSimulation:Wait()
+				preSimulation:Wait()
 			until os.clock() >= loadDeadline
 
 			assert(initialCharacter and initialHumanoid and hasR6Body(initialCharacter),
@@ -65325,15 +65381,23 @@ factories["main/reanimation/death_reanimation"] = function(...)
 			local queued = setmetatable({}, { __mode = "k" })
 			local warnedAboutReplication = false
 
+			-- One check instead of the same four-condition block pasted three times.
+			local function stillValid(character, humanoid)
+				return not ctx.IsStopping()
+					and character.Parent ~= nil
+					and humanoid.Health > 0
+					and physicalPlayer.Character == character
+			end
+
 			local function waitForController()
-				local deadline = os.clock() + 12
+				local deadline = os.clock() + LOAD_TIMEOUT
 				while not ctx.IsStopping() and os.clock() < deadline do
 					local controller = ctx.Reanimate.Character
 					local controllerRoot = controller and controller:FindFirstChild("HumanoidRootPart")
 					if controller and controller.Parent and controllerRoot and controllerRoot:IsA("BasePart") then
 						return controller
 					end
-					ctx.RunService.PreSimulation:Wait()
+					preSimulation:Wait()
 				end
 				return nil
 			end
@@ -65346,34 +65410,64 @@ factories["main/reanimation/death_reanimation"] = function(...)
 
 				-- Pivot the whole model in one operation so its joints keep their offsets.
 				character:PivotTo(destination * pivotOffset)
-				for _, object in ipairs(character:GetDescendants()) do
-					if object:IsA("BasePart") then
-						pcall(function()
-							object.AssemblyLinearVelocity = Vector3.zero
-							object.AssemblyAngularVelocity = Vector3.zero
-						end)
-					end
-				end
+				zeroBody(character)
 			end
 
 			local function requestDeath(humanoid)
 				local signalAttempted = false
 				if type(replicatesignal) == "function" then
-					signalAttempted = pcall(function()
-						replicatesignal(humanoid.ServerBreakJoints)
-					end)
+					signalAttempted = pcall(fireDeathSignal, humanoid)
 				end
 
 				-- Local fallback only: a server may reject or overwrite these changes.
-				pcall(function()
-					humanoid.Health = 0
-					humanoid:ChangeState(Enum.HumanoidStateType.Dead)
-				end)
+				pcall(killLocally, humanoid)
 
 				if not signalAttempted and not warnedAboutReplication then
 					warnedAboutReplication = true
 					ctx.Notify("The death signal could not be submitted by this executor. The server may keep the character alive.")
 				end
+			end
+
+			local function process(character)
+				local deadline = os.clock() + LOAD_TIMEOUT
+				local humanoid, root
+				repeat
+					if ctx.IsStopping() or not character.Parent then
+						return
+					end
+					humanoid = character:FindFirstChildOfClass("Humanoid")
+					root = character:FindFirstChild("HumanoidRootPart")
+					if humanoid and root and hasR6Body(character) then
+						break
+					end
+					preSimulation:Wait()
+				until os.clock() >= deadline
+
+				if not humanoid or not root or not root:IsA("BasePart") or not hasR6Body(character) then
+					ctx.Notify("Death Reanimation skipped a character that did not finish loading.")
+					return
+				end
+				if humanoid.RigType ~= Enum.HumanoidRigType.R6 then
+					ctx.Notify("Death Reanimation skipped a non-R6 respawn.")
+					return
+				end
+				if not stillValid(character, humanoid) then
+					return
+				end
+
+				if not waitForController() or not stillValid(character, humanoid) then
+					return
+				end
+
+				-- Give the R6 follower one simulation phase to observe this body.
+				preSimulation:Wait()
+				if not stillValid(character, humanoid) then
+					return
+				end
+
+				moveBodyRemote(character, root)
+				processed[character] = true
+				requestDeath(humanoid)
 			end
 
 			local function queueCharacter(character)
@@ -65383,58 +65477,15 @@ factories["main/reanimation/death_reanimation"] = function(...)
 				queued[character] = true
 
 				ctx.Spawn(function()
-					local deadline = os.clock() + 12
-					local humanoid, root
-					repeat
-						if ctx.IsStopping() or not character.Parent then
-							queued[character] = nil
-							return
-						end
-						humanoid = character:FindFirstChildOfClass("Humanoid")
-						root = character:FindFirstChild("HumanoidRootPart")
-						if humanoid and root and hasR6Body(character) then
-							break
-						end
-						ctx.RunService.PreSimulation:Wait()
-					until os.clock() >= deadline
-
-					if not humanoid or not root or not root:IsA("BasePart") or not hasR6Body(character) then
-						queued[character] = nil
-						ctx.Notify("Death Reanimation skipped a character that did not finish loading.")
-						return
-					end
-					if humanoid.RigType ~= Enum.HumanoidRigType.R6 then
-						queued[character] = nil
-						ctx.Notify("Death Reanimation skipped a non-R6 respawn.")
-						return
-					end
-					if humanoid.Health <= 0 or ctx.PhysicalPlayer.Character ~= character then
-						queued[character] = nil
-						return
-					end
-
-					if not waitForController() or ctx.IsStopping() or not character.Parent
-						or humanoid.Health <= 0 or ctx.PhysicalPlayer.Character ~= character then
-						queued[character] = nil
-						return
-					end
-
-					-- Give the R6 follower one simulation phase to observe this body.
-					ctx.RunService.PreSimulation:Wait()
-					if ctx.IsStopping() or not character.Parent or humanoid.Health <= 0
-						or ctx.PhysicalPlayer.Character ~= character then
-						queued[character] = nil
-						return
-					end
-
-					moveBodyRemote(character, root)
-					processed[character] = true
+					local ok, err = pcall(process, character)
+					-- Always released, even if something above errored.
 					queued[character] = nil
-					requestDeath(humanoid)
+					if not ok then
+						ctx.Notify("Death Reanimation error: " .. tostring(err))
+					end
 				end)
 			end
 
-			local physicalPlayer = ctx.PhysicalPlayer or ctx.Player
 			ctx.Connect(physicalPlayer.CharacterAdded, function(character)
 				if settings.RepeatOnRespawn then
 					queueCharacter(character)
